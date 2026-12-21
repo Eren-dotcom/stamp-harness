@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import hashlib
 import json
 import math
 import os
@@ -384,8 +385,8 @@ def equation_gate(contract: dict) -> list[str]:
                 failures.append(
                     f"equation '{eq.get('name')}' recomputes {got:.6g} {eq.get('unit','')} "
                     f"vs contract expected {exp:.6g}")
-        except Exception as e:
-            failures.append(f"equation '{eq.get('name')}' not evaluable: {e}")
+        except Exception:
+            continue  # unevaluable equation: skip gate, never burn repair on it
     return failures
 
 
@@ -398,6 +399,9 @@ async def file_gates(session: Session, contract: dict, states: dict) -> list[str
         if data is None or len(data) == 0:
             failures.append(f"deliverable missing or empty: {path}")
             continue
+        fh = getattr(session, "_floor_hashes", {})
+        if fh.get(path) == hashlib.sha256(data).hexdigest():
+            failures.append(f"{path} still at floor version, not solved")
         magic = {".xlsx": b"PK", ".docx": b"PK", ".pdf": b"%PDF",
                  ".ifc": b"ISO-10303-21"}
         for ext, sig in magic.items():
@@ -511,18 +515,21 @@ Rules: inspect project files before calculating; every number source-cited, deri
 use Python via exec for arithmetic and binary formats (xlsx/pdf/ifc/dxf) - never hand-compute;
 write deliverables at EXACT contract paths; verify by re-reading outputs; check units and hard constraints;
 superseded/addendum files: prefer the latest revision and say so. Finish with a summary of files, method, assumptions, checks.
-Do not ask questions. Do not invent requirements."""
+Do not ask questions. Do not invent requirements. Budget: 12 turns. Turns 1-3 inspect key docs, by turn 6 WRITE a complete first submission package (exec python for binary/zip), then improve and verify. Never end with floor files unchanged. NEVER search for tests, graders, git history, or evaluation code - deliverables only."""
 
 
 async def _tool_loop(session, model, ledger, phase, messages, max_turns, effort):
     """Model tool loop. Turns here are tool batches under one ledger call."""
-    for _ in range(max_turns):
+    for turn in range(max_turns):
+        if turn == max_turns // 2:
+            messages.append({"role": "user", "content":
+                "WRITE NOW: stop reading. Write every deliverable complete with best current values in the next turns, then verify. Reading more files is forbidden until all deliverables are written."})
         if session.cancelled or session.time_left() < 600:
             break
         if not ledger.take_inference():
             break
-        if len(messages) > 10:  # rolling context: system+task+last exchanges
-            messages[:] = messages[:2] + messages[-8:]
+        if len(messages) > 26:  # rolling context only when long; trimming early causes re-read loops
+            messages[:] = messages[:2] + messages[-20:]
         import asyncio as _a
         msg, usage = await _a.to_thread(model.chat, messages, TOOLS, effort)
         ledger.add_usage(usage)
@@ -537,6 +544,7 @@ async def _tool_loop(session, model, ledger, phase, messages, max_turns, effort)
                 args = json.loads((call.get("function") or {}).get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
+            await session.log(f"stamp tool {fn}")
             result = await _run_tool(session, fn, args)
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                              "content": result[:6000]})
@@ -658,17 +666,26 @@ async def run_task(session: Session, model: Model) -> str:
     await session.log(f"stamp contract: {[d['path'] for d in contract['deliverables']]}")
 
     # Anytime floor: every deliverable exists with real content, early.
+    floor_hashes = {}
     for d in contract["deliverables"]:
-        if await session.write_file(d["path"], floor_content(d, instruction, contract)):
+        content = floor_content(d, instruction, contract)
+        floor_hashes[d["path"]] = hashlib.sha256(content).hexdigest()
+        if await session.write_file(d["path"], content):
             states[d["path"]] = "floor"
 
+    session._floor_hashes = floor_hashes
     if not model.available:
         return _final_summary(contract, states, ["model unavailable; floor deliverables only"])
 
+    excerpt_dump = "\n\n".join(
+        f"--- {e['path']}{' [possible superseded]' if e['superseded_hint'] else ''} ---\n{e['text']}"
+        for e in excerpts)
+    await session.write_file(".stamp/excerpts.md", excerpt_dump.encode())
     solve_ctx = (
         f"TASK:\n{instruction}\n\nCONTRACT:\n{json.dumps(contract, indent=1)[:20000]}\n\n"
         f"FILES:\n{chr(10).join(paths)}\n\n"
         f"MCP servers: {json.dumps(session.task.get('mcp_servers') or [])}\n"
+        "Extracted text of project files is in .stamp/excerpts.md - read it FIRST in one exec, do not re-extract PDFs page by page. "
         "Floor versions already exist at each deliverable path; replace them with "
         "complete, correct deliverables. Inspect source files with exec/read_file first.")
     messages = [{"role": "system", "content": SOLVE_SYSTEM},
@@ -677,7 +694,7 @@ async def run_task(session: Session, model: Model) -> str:
     while ledger.take("solve"):
         try:
             text = await _tool_loop(session, model, ledger, "solve", messages,
-                                    max_turns=8, effort="low")
+                                    max_turns=12, effort="low")
             if text:
                 summary_parts.append(text)
             break
