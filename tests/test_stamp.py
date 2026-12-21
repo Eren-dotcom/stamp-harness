@@ -29,6 +29,51 @@ def test_contract_lint_drops_uncited():
     assert [q["name"] for q in c["quantities"]] == ["y"]
 
 
+def test_archive_contents_fold_floor_and_gates():
+    import hashlib
+    import io
+    import zipfile
+    c = H.parse_contract(json.dumps({"deliverables": [
+        {"path": "output/submission.zip", "format": "zip"},
+        {"path": "report.md", "format": "md", "required": ["Load"]},
+        {"path": "schedule.xlsx", "format": "xlsx"},
+        {"path": "output/extra.md", "format": "md"}]}))
+    assert [d["path"] for d in c["deliverables"]] == [
+        "output/submission.zip", "output/extra.md"]
+    arc = c["deliverables"][0]
+    assert [m["path"] for m in arc["contents"]] == ["report.md", "schedule.xlsx"]
+
+    floor = H.floor_content(arc, "zip it", c)
+    with zipfile.ZipFile(io.BytesIO(floor)) as z:
+        assert sorted(z.namelist()) == ["report.md", "schedule.xlsx"]
+        inner_floor = z.read("report.md")
+
+    class S:
+        _floor_hashes = {"output/submission.zip!report.md":
+                         hashlib.sha256(inner_floor).hexdigest()}
+        def __init__(self, data):
+            self.data = data
+        async def read_file(self, path):
+            return self.data if path == "output/submission.zip" else b"x"
+
+    # Floor archive: inner member flagged, not loose root files.
+    fails = asyncio.run(H.file_gates(S(floor), c, {}))
+    assert any("submission.zip!report.md still at floor" in f for f in fails), fails
+    assert not any(f.startswith("report.md ") for f in fails), fails
+
+    # Solved archive passes; missing member fails.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("report.md", "# R\nLoad 15 kN\n")
+        z.writestr("schedule.xlsx", b"PK\x03\x04real")
+    assert asyncio.run(H.file_gates(S(buf.getvalue()), c, {})) == []
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("report.md", "# R\nLoad 15 kN\n")
+    fails = asyncio.run(H.file_gates(S(buf.getvalue()), c, {}))
+    assert any("member missing" in f and "schedule.xlsx" in f for f in fails), fails
+
+
 def test_excerpt_budget_and_superseded_last():
     files = [{"path": "old_SUPERSEDED.md", "text": "x" * 5000},
              {"path": "spec.md", "text": "y" * 5000}]

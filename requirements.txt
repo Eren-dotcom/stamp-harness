@@ -3,3 +3,4 @@ openpyxl>=3.1
 python-docx>=1.1
 fpdf2>=2.8
 pypdf>=5
+ifcopenshell>=0.8

@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
+import io
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import re
 import time
 import urllib.request
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 
 # ---------------------------------------------------------------- ledger
@@ -288,12 +290,15 @@ async def intake(session: Session) -> tuple[list[str], list[dict]]:
 # ---------------------------------------------------------------- contract
 
 CONTRACT_SYSTEM = """You compile an engineering task into a deliverable contract. Reply with ONLY a JSON object:
-{"deliverables":[{"path":"exact/path/from/instruction","format":"md|xlsx|pdf|csv|json|ifc|dxf|txt|other","required":["field or section"],"script_checked":true}],
+{"deliverables":[{"path":"exact/path/from/instruction","format":"md|xlsx|pdf|csv|json|ifc|dxf|txt|zip|other","required":["field or section"],"script_checked":true,
+   "contents":[{"path":"inner/name.ext","format":"xlsx","required":["field"]}]}],
  "quantities":[{"name":"x","value":0,"unit":"kN","provenance":{"source_ref":"file p.1"} }],
  "hard_constraints":[{"text":"...","provenance":{"source_ref":"..."}}],
  "equations":[{"name":"...","expression":"a*b/c","variables":{"a":1},"expected":0,"unit":"kN","provenance":{"derived_from":"formula + inputs"}}],
  "assumptions":["..."]}
 Rules: paths ONLY as stated in the instruction (mark inferred paths with "inferred":true).
+Archive rule: if the instruction says deliver a .zip containing named files, that is ONE deliverable
+(the zip path); the named inner files go in its "contents", never as separate deliverables.
 Every quantity/constraint/equation needs provenance: source_ref OR derived_from OR assumption.
 Never invent a requirement. Unknown -> omit and list under assumptions. No markdown fences."""
 
@@ -312,9 +317,37 @@ def parse_contract(text: str) -> dict:
     # Source-bounded lint: uncited items never become executable gates.
     for key in ("quantities", "hard_constraints", "equations"):
         c[key] = [i for i in c[key] if isinstance(i, dict) and _has_provenance(i)]
-    c["deliverables"] = [d for d in c["deliverables"]
-                         if isinstance(d, dict) and d.get("path")]
+    c["deliverables"] = _fold_archive_contents(
+        [d for d in c["deliverables"] if isinstance(d, dict) and d.get("path")])
     return c
+
+
+def _fold_archive_contents(deliverables: list) -> list:
+    """One .zip deliverable + bare filenames = archive and its members.
+
+    The graded path is the archive; inner files listed bare in the
+    instruction are its contents, not separate root deliverables.
+    Deliverables with a directory stay separate (graded on their own).
+    """
+    archives = [d for d in deliverables
+                if str(d["path"]).lower().endswith(".zip")]
+    if len(archives) != 1:
+        return deliverables
+    arc = archives[0]
+    contents = [c for c in (arc.get("contents") or [])
+                if isinstance(c, dict) and c.get("path")]
+    seen = {c["path"] for c in contents}
+    kept = []
+    for d in deliverables:
+        p = str(d["path"])
+        if d is not arc and "/" not in p.strip("/") and p not in seen:
+            contents.append(d)
+            seen.add(p)
+        else:
+            kept.append(d)
+    if contents:
+        arc["contents"] = contents
+    return kept
 
 
 def _has_provenance(item: dict) -> bool:
@@ -322,7 +355,7 @@ def _has_provenance(item: dict) -> bool:
     return any(p.get(k) for k in ("source_ref", "derived_from", "assumption"))
 
 
-_PATH_RE = re.compile(r"/?[\w./-]+\.(?:md|txt|csv|json|xlsx|pdf|docx|ifc|dxf|png|jpg|html|yaml|yml)\b")
+_PATH_RE = re.compile(r"/?[\w./-]+\.(?:md|txt|csv|json|xlsx|pdf|docx|ifc|dxf|png|jpg|html|yaml|yml|zip)\b")
 
 
 def fallback_contract(instruction: str) -> dict:
@@ -336,7 +369,8 @@ def fallback_contract(instruction: str) -> dict:
                 deliverables.append({"path": p, "format": p.rsplit(".", 1)[-1],
                                      "required": [], "script_checked": True,
                                      "inferred": True})
-    return {"deliverables": deliverables[:12], "quantities": [],
+    return {"deliverables": _fold_archive_contents(deliverables[:12]),
+            "quantities": [],
             "hard_constraints": [], "equations": [],
             "assumptions": ["contract from instruction paths only (model unavailable)"]}
 
@@ -390,33 +424,60 @@ def equation_gate(contract: dict) -> list[str]:
     return failures
 
 
-async def file_gates(session: Session, contract: dict, states: dict) -> list[str]:
-    """Path/format/placeholder gates on solved/final files only."""
+_MAGIC = {".xlsx": b"PK", ".docx": b"PK", ".zip": b"PK", ".pdf": b"%PDF",
+          ".ifc": b"ISO-10303-21"}
+
+
+def _check_bytes(label: str, data: bytes, d: dict, floor_hash) -> list[str]:
     failures = []
+    if floor_hash == hashlib.sha256(data).hexdigest():
+        failures.append(f"{label} still at floor version, not solved")
+    for ext, sig in _MAGIC.items():
+        if label.lower().endswith(ext) and not data.startswith(sig):
+            failures.append(f"{label} invalid {ext} format (magic bytes)")
+    try:
+        text = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        text = ""
+    if text and PLACEHOLDER_RE.search(text):
+        failures.append(f"placeholder text in {label}")
+    for req in d.get("required") or []:
+        if len(str(req).split()) > 8:
+            continue
+        if text and str(req).lower() not in text.lower():
+            failures.append(f"{label} missing required item: {req}")
+    return failures
+
+
+async def file_gates(session: Session, contract: dict, states: dict) -> list[str]:
+    """Path/format/placeholder gates, incl. archive members."""
+    failures = []
+    fh = getattr(session, "_floor_hashes", {})
     for d in contract.get("deliverables", []):
         path = d["path"]
         data = await session.read_file(path)
         if data is None or len(data) == 0:
             failures.append(f"deliverable missing or empty: {path}")
             continue
-        fh = getattr(session, "_floor_hashes", {})
-        if fh.get(path) == hashlib.sha256(data).hexdigest():
-            failures.append(f"{path} still at floor version, not solved")
-        magic = {".xlsx": b"PK", ".docx": b"PK", ".pdf": b"%PDF",
-                 ".ifc": b"ISO-10303-21"}
-        for ext, sig in magic.items():
-            if path.lower().endswith(ext) and not data.startswith(sig):
-                failures.append(f"{path} invalid {ext} format (magic bytes)")
-        if states.get(path) in ("solved", "repaired", "final"):
+        failures += _check_bytes(path, data, d, fh.get(path))
+        if d.get("contents"):
             try:
-                text = data.decode("utf-8", errors="strict")
-            except UnicodeDecodeError:
-                text = ""
-            if text and PLACEHOLDER_RE.search(text):
-                failures.append(f"placeholder text in {path}")
-            for req in d.get("required") or []:
-                if text and str(req).lower() not in text.lower():
-                    failures.append(f"{path} missing required item: {req}")
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    members = {n: z.read(n) for n in z.namelist()
+                               if not n.endswith("/")}
+            except Exception:
+                failures.append(f"{path} is not a readable zip archive")
+                continue
+            for c in d["contents"]:
+                name = c["path"]
+                inner = members.get(name) or next(
+                    (v for k, v in members.items()
+                     if k.rsplit("/", 1)[-1] == name.rsplit("/", 1)[-1]), None)
+                label = f"{path}!{name}"
+                if not inner:
+                    failures.append(f"archive member missing or empty: {label}")
+                    continue
+                failures += _check_bytes(label, inner, c, fh.get(label))
     return failures
 
 
@@ -425,6 +486,15 @@ async def file_gates(session: Session, contract: dict, states: dict) -> list[str
 def floor_content(d: dict, instruction: str, contract: dict) -> bytes:
     """Content-bearing best-effort floor. Never stub/TODO text."""
     fmt = (d.get("format") or d["path"].rsplit(".", 1)[-1]).lower()
+    if fmt == "zip":
+        buf = io.BytesIO()
+        members = d.get("contents") or [
+            {"path": "design_basis.md", "format": "md", "required": []}]
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for c in members:
+                info = zipfile.ZipInfo(c["path"], date_time=(2026, 1, 1, 0, 0, 0))
+                z.writestr(info, floor_content(c, instruction, contract))
+        return buf.getvalue()
     assumptions = "; ".join(contract.get("assumptions") or []) or "none recorded"
     required = ", ".join(str(r) for r in d.get("required") or []) or "as instructed"
     if fmt == "json":
@@ -514,6 +584,7 @@ SOLVE_SYSTEM = """You are Stamp, an engineering agent. Produce the contract deli
 Rules: inspect project files before calculating; every number source-cited, derived by shown formula, or stated assumption;
 use Python via exec for arithmetic and binary formats (xlsx/pdf/ifc/dxf) - never hand-compute;
 write deliverables at EXACT contract paths; verify by re-reading outputs; check units and hard constraints;
+archive deliverable: write its "contents" files complete, then zip exactly those member names into the archive path - the archive is the graded file, loose root copies do not count;
 superseded/addendum files: prefer the latest revision and say so. Finish with a summary of files, method, assumptions, checks.
 Do not ask questions. Do not invent requirements. Budget: 12 turns. Turns 1-3 inspect key docs, by turn 6 WRITE a complete first submission package (exec python for binary/zip), then improve and verify. Never end with floor files unchanged. NEVER search for tests, graders, git history, or evaluation code - deliverables only."""
 
@@ -521,7 +592,7 @@ Do not ask questions. Do not invent requirements. Budget: 12 turns. Turns 1-3 in
 async def _tool_loop(session, model, ledger, phase, messages, max_turns, effort):
     """Model tool loop. Turns here are tool batches under one ledger call."""
     for turn in range(max_turns):
-        if turn == max_turns // 2:
+        if turn in (4, 8):
             messages.append({"role": "user", "content":
                 "WRITE NOW: stop reading. Write every deliverable complete with best current values in the next turns, then verify. Reading more files is forbidden until all deliverables are written."})
         if session.cancelled or session.time_left() < 600:
@@ -531,7 +602,8 @@ async def _tool_loop(session, model, ledger, phase, messages, max_turns, effort)
         if len(messages) > 26:  # rolling context only when long; trimming early causes re-read loops
             messages[:] = messages[:2] + messages[-20:]
         import asyncio as _a
-        msg, usage = await _a.to_thread(model.chat, messages, TOOLS, effort)
+        tools = TOOLS if turn < 4 else [t for t in TOOLS if t["function"]["name"] in ("exec", "write_file")]
+        msg, usage = await _a.to_thread(model.chat, messages, tools, effort)
         ledger.add_usage(usage)
         await session.usage(model.name, usage)
         messages.append(msg)
@@ -545,7 +617,7 @@ async def _tool_loop(session, model, ledger, phase, messages, max_turns, effort)
             except json.JSONDecodeError:
                 args = {}
             await session.log(f"stamp tool {fn}")
-            result = await _run_tool(session, fn, args)
+            result = await _run_tool(session, fn, args, turn)
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
                              "content": result[:6000]})
     return ""
@@ -595,10 +667,13 @@ async def _mcp_rpc(session: Session, method: str, params: dict) -> dict:
     return parsed
 
 
-async def _run_tool(session: Session, fn: str, args: dict) -> str:
+async def _run_tool(session: Session, fn: str, args: dict, turn: int = 0) -> str:
     try:
         if fn == "exec":
-            r = await session.exec(str(args.get("command", ""))[:20000],
+            cmd = str(args.get("command", ""))
+            if turn >= 4 and re.match(r"\s*(cat|head|tail|grep|find|ls|sed|awk)\b", cmd):
+                return "BLOCKED: reading phase over. Write deliverables now (write_file build script, then exec it)."
+            r = await session.exec(cmd[:20000],
                                    int(args.get("timeout_sec") or 300))
             return f"exit={r.get('exit_code')} timed_out={r.get('timed_out')}\n{r.get('output','')}"
         if fn == "read_file":
@@ -635,6 +710,25 @@ async def _run_tool(session: Session, fn: str, args: dict) -> str:
 
 # ---------------------------------------------------------------- main run
 
+async def _package_archives(session: Session, contract: dict) -> None:
+    """Harness (not model) builds .zip deliverables from loose member files
+    the model wrote next to the archive. Members still at floor keep floor."""
+    import io, zipfile as _zf
+    for d in contract.get("deliverables", []):
+        if not d["path"].lower().endswith(".zip") or not d.get("contents"):
+            continue
+        base = d["path"].rsplit("/", 1)[0] + "/" if "/" in d["path"] else ""
+        buf = io.BytesIO()
+        with _zf.ZipFile(buf, "w", _zf.ZIP_DEFLATED) as z:
+            for c in d["contents"]:
+                name = c["path"].rsplit("/", 1)[-1]
+                data = await session.read_file(base + name)
+                if data is None:
+                    data = floor_content(c, "", contract)
+                z.writestr(name, data)
+        await session.write_file(d["path"], buf.getvalue())
+
+
 async def run_task(session: Session, model: Model) -> str:
     instruction = session.task.get("instruction", "")
     ledger = Ledger()
@@ -670,6 +764,11 @@ async def run_task(session: Session, model: Model) -> str:
     for d in contract["deliverables"]:
         content = floor_content(d, instruction, contract)
         floor_hashes[d["path"]] = hashlib.sha256(content).hexdigest()
+        if d.get("contents"):
+            with zipfile.ZipFile(io.BytesIO(content)) as z:
+                for c in d["contents"]:
+                    floor_hashes[f"{d['path']}!{c['path']}"] = hashlib.sha256(
+                        z.read(c["path"])).hexdigest()
         if await session.write_file(d["path"], content):
             states[d["path"]] = "floor"
 
@@ -687,20 +786,21 @@ async def run_task(session: Session, model: Model) -> str:
         f"MCP servers: {json.dumps(session.task.get('mcp_servers') or [])}\n"
         "Extracted text of project files is in .stamp/excerpts.md - read it FIRST in one exec, do not re-extract PDFs page by page. "
         "Floor versions already exist at each deliverable path; replace them with "
-        "complete, correct deliverables. Inspect source files with exec/read_file first.")
+        "complete, correct deliverables. For a .zip deliverable write each member file LOOSE in the same folder as the zip (e.g. output/design_record.json); the harness packages the zip itself - do not create the zip. Binary formats (xlsx/docx/pdf/dxf/ifc) must be produced by a Python script via exec, never write_file text. For .ifc use ifcopenshell (installed): create IfcProject/Site/Building/Storey hierarchy, required property sets, then model.write(path). Skeleton: import ifcopenshell, ifcopenshell.api; m=ifcopenshell.api.run('project.create_entity',file=m) pattern - or simpler: m=ifcopenshell.file(schema='IFC4'); create IfcProject with IfcUnitAssignment (SI METRE), IfcSite, IfcBuilding, IfcBuildingStorey, IfcRelAggregates chain, IfcPropertySet via IfcRelDefinesByProperties, geometry via IfcShapeRepresentation/IfcExtrudedAreaSolid if required; m.write(path). Verify by reopening with ifcopenshell.open and printing entity counts.")
     messages = [{"role": "system", "content": SOLVE_SYSTEM},
                 {"role": "user", "content": solve_ctx}]
 
     while ledger.take("solve"):
         try:
             text = await _tool_loop(session, model, ledger, "solve", messages,
-                                    max_turns=12, effort="low")
+                                    max_turns=12, effort="high")
             if text:
                 summary_parts.append(text)
             break
         except ModelError as e:
             await session.log(f"stamp solve failed: {e}")
             break
+    await _package_archives(session, contract)
     for p in states:
         states[p] = "solved"
 
@@ -726,6 +826,7 @@ async def run_task(session: Session, model: Model) -> str:
         except ModelError as e:
             await session.log(f"stamp repair failed: {e}")
             break
+        await _package_archives(session, contract)
         for p in states:
             states[p] = "repaired"
 
