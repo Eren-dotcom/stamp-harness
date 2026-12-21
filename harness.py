@@ -820,7 +820,7 @@ async def run_task(session: Session, model: Model) -> str:
                          + "\n- ".join(failures)})
         try:
             text = await _tool_loop(session, model, ledger, "repair", messages,
-                                    max_turns=4, effort="high")
+                                    max_turns=6, effort="high")
             if text:
                 summary_parts.append(text)
         except ModelError as e:
